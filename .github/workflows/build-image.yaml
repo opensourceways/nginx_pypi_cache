@@ -1,0 +1,253 @@
+name: Build & Push nginx-pypi-cache image
+
+# 手动触发：构建多架构（linux/amd64 + linux/arm64）nginx-pypi-cache 镜像并推送 SWR。
+# 不在 push 时自动跑（省资源、避免堆镜像 tag）。
+# 触发：Actions 页面 → Run workflow，可选填 image_tag。
+#
+# 构建面：opensourceways org 在 gy-006 的 buildkit runner（scale set
+# linux-{amd64,aarch64}-cpu-4-buildkit-gy006，labels: linux-{amd64,aarch64}-cpu-4 + gy006）。
+# job pod 的 postStart 已通过 dispatcher 领到 buildkitd worker 并建好 buildx 的 remote
+# builder（名字 buildkitd 且 --use），所以这里：
+#   - 不要 setup-buildx-action（自建 builder 会把默认 builder 换成不存在的本地 dockerd）
+#   - 不要 setup-qemu-action（每个 arch 在各自架构的 worker 上原生构建，不做模拟）
+# 多架构 tag 由 merge job 用两个 arch 的 digest 合成，保持 SWR 要求的 Docker v2 manifest list。
+#
+# 本仓由 fork githubliuyang777/nginx_pypi_cache（上游 hauntsaninja/nginx_pypi_cache）
+# 迁入 opensourceways 组织；相对上游仅 2 个 nginx.conf 定制提交（回源改清华镜像 +
+# 新增 /pypi/web/packages/ 与 /pypi/web/simple/ 缓存 location），Dockerfile 与上游一致。
+on:
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: '镜像 tag（默认 <branch>-<shortsha>）'
+        type: string
+        required: false
+
+env:
+  REGISTRY: swr.cn-southwest-2.myhuaweicloud.com
+  IMAGE_NAME: swr.cn-southwest-2.myhuaweicloud.com/modelfoundry/nginx-pypi-cache
+  # 基础镜像：集群到 docker.io 不通，用 SWR 上同一区域的多架构 nginx（amd64/arm64 已实测可拉）
+  NGINX_IMAGE: swr.cn-southwest-2.myhuaweicloud.com/modelfoundry/nginx:1.23.2
+
+# container 作业的默认 shell 是 sh，脚本里的 `set -o pipefail` 会直接报
+# "Illegal option -o pipefail"；显式用 bash。
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: build-image-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    # 按 arch 分别落 buildkit runner：amd64 / arm64 各自原生构建。
+    runs-on:
+      - ${{ matrix.label }}
+      - gy006
+    # 必须显式写 container：ARC 只在 workflow 声明了 container 时才创建 job pod
+    # 并套用 PodTemplate（Vault 注入的 mTLS 证书、buildkit-acquire/buildx、squid CA 全在
+    # 模板里）。不写的话步骤直接跑在 runner 容器里，模板里的东西一个都没有。
+    container:
+      image: swr.cn-north-12.myhuaweicloud.com/base_image/ascend-ci/cann:9.0.0-a3-ubuntu22.04-py3.12
+    # worker 平时被 KEDA 缩到 0，首次构建要算冷启动；给足余量。
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            label: linux-amd64-cpu-4
+          - arch: arm64
+            label: linux-aarch64-cpu-4
+    steps:
+      - name: Ensure git and curl
+        # 兜底：换更瘦的 root 镜像时这里会自动补装（走集群 squid，实测约 7s）；
+        # 当前 CANN 镜像已自带 git/curl，直接跳过。
+        run: |
+          set -euo pipefail
+          if command -v git >/dev/null 2>&1 && command -v curl >/dev/null 2>&1; then
+            echo "git/curl 已存在"
+            exit 0
+          fi
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends git curl ca-certificates
+          git --version
+          curl --version | head -1
+
+      - uses: actions/checkout@v5
+
+      - name: Login to SWR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.SWR_USERNAME }}
+          password: ${{ secrets.SWR_PASSWORD }}
+
+      - name: Ensure buildx remote builder
+        # pod 模板的 postStart 也会建 remote builder，但它把所有失败都丢进 /dev/null：
+        # 一旦 acquire/握手没成，builder 就悄悄不存在，build-push-action 会退回本地
+        # dockerd（pod 里没有）报 unix:///var/run/docker.sock。这里自己建一遍，
+        # 带重试和可见日志。
+        run: |
+          set -euo pipefail
+          echo "== docker buildx ls"
+          docker buildx ls || true
+          if docker buildx inspect buildkitd >/dev/null 2>&1; then
+            docker buildx use buildkitd
+            docker buildx inspect --bootstrap buildkitd
+            exit 0
+          fi
+
+          echo "== mTLS 证书"
+          ls -l /home/user/.docker/ || true
+
+          arch=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
+          if ! command -v buildkit-acquire >/dev/null 2>&1; then
+            echo "::error::buildkit-acquire 不在 PATH 上（当前 PATH=$PATH）"
+            exit 1
+          fi
+
+          endpoint=""
+          for i in $(seq 1 20); do
+            err=$(buildkit-acquire --arch "$arch" \
+                    --dispatcher http://buildkitd-dispatcher.buildkitd:8080 \
+                    --lease-file /tmp/buildkit-lease-id 2>&1 >/tmp/acquire.out || true)
+            endpoint=$(cat /tmp/acquire.out 2>/dev/null || true)
+            if [ -n "$endpoint" ]; then echo "endpoint=$endpoint"; break; fi
+            echo "acquire 第 $i 次没拿到 worker：${err:-（无输出）}；6s 后重试"
+            sleep 6
+          done
+          [ -n "$endpoint" ] || { echo "::error::buildkit-acquire 拿不到 worker"; exit 1; }
+
+          for i in $(seq 1 10); do
+            docker buildx rm buildkitd >/dev/null 2>&1 || true
+            if docker buildx create --name buildkitd --driver remote \
+                 --driver-opt cacert=/home/user/.docker/ca.pem \
+                 --driver-opt cert=/home/user/.docker/cert.pem \
+                 --driver-opt key=/home/user/.docker/key.pem \
+                 "$endpoint" --use \
+               && docker buildx inspect --bootstrap buildkitd; then
+              echo "remote builder ready"
+              exit 0
+            fi
+            echo "builder 第 $i 次创建/握手失败，10s 后重试"
+            sleep 10
+          done
+          echo "::error::buildx remote builder 建不起来"
+          exit 1
+
+      - name: Build and push by digest (linux/${{ matrix.arch }})
+        id: build
+        env:
+          # RUN 失败时要看完整输出，默认进度模式会截断
+          BUILDKIT_PROGRESS: plain
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          # 只按 digest 推送、不打 tag：多架构 tag 由 merge job 一次性合成，
+          # 避免每个 arch 在 SWR 里留一个中间 tag。
+          # oci-mediatypes=false：SWR 不接受 OCI image index，单 arch manifest 用 Docker v2。
+          outputs: "type=image,name=${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true,oci-mediatypes=false"
+          # gy-006 到 registry-1.docker.io 不通（实测 504/超时），基础镜像用 SWR 同一区域的
+          # modelfoundry/nginx 镜像（amd64/arm64 都实测可拉）
+          build-args: |
+            NGINX_IMAGE=${{ env.NGINX_IMAGE }}
+          provenance: false
+          sbom: false
+          # 缓存走 runner 侧 cache API（与本地 daemon 无关），按 arch 分 scope 避免互相覆盖。
+          cache-from: type=gha,scope=nginx-pypi-cache-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=nginx-pypi-cache-${{ matrix.arch }}
+
+      - name: Save digest
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/digests
+          digest='${{ steps.build.outputs.digest }}'
+          [ -n "$digest" ] || { echo "::error::build-push-action 没有返回 digest"; exit 1; }
+          echo "$digest" > "/tmp/digests/${{ matrix.arch }}"
+          echo "linux/${{ matrix.arch }} -> $digest"
+
+      - name: Upload digest
+        uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.arch }}
+          path: /tmp/digests/${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    needs: build
+    runs-on:
+      - linux-amd64-cpu-4
+      - gy006
+    container:
+      image: swr.cn-north-12.myhuaweicloud.com/base_image/ascend-ci/cann:9.0.0-a3-ubuntu22.04-py3.12
+    timeout-minutes: 30
+    steps:
+      - name: Resolve image tag
+        id: r
+        run: |
+          it="${{ inputs.image_tag }}"
+          if [ -z "$it" ]; then
+            short=$(printf '%s' "$GITHUB_SHA" | cut -c1-6)
+            branch=$(printf '%s' "${GITHUB_REF_NAME}" | sed -E 's#[^A-Za-z0-9_.-]#-#g')
+            it="${branch}-${short}"
+          fi
+          it="${it:0:120}"
+          echo "image_tag=${it}" >> "$GITHUB_OUTPUT"
+          echo "image_tag=${it}"
+
+      - name: Download digests
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: digest-*
+          merge-multiple: true
+
+      - name: Login to SWR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.SWR_USERNAME }}
+          password: ${{ secrets.SWR_PASSWORD }}
+
+      - name: Create multi-arch manifest list
+        env:
+          TAG: ${{ steps.r.outputs.image_tag }}
+          # 老版本 docker CLI 的 `docker manifest` 仍受 experimental 开关控制。
+          DOCKER_CLI_EXPERIMENTAL: enabled
+        run: |
+          set -euo pipefail
+          target="${IMAGE_NAME}:${TAG}"
+          sources=()
+          for f in /tmp/digests/*; do
+            arch=$(basename "$f")
+            digest=$(tr -d '[:space:]' < "$f")
+            [ -n "$digest" ] || { echo "::error::$arch 的 digest 为空"; exit 1; }
+            sources+=("${IMAGE_NAME}@${digest}")
+            echo "source ${arch}: ${IMAGE_NAME}@${digest}"
+          done
+          [ "${#sources[@]}" -eq 2 ] || { echo "::error::期望 2 个 arch，实际 ${#sources[@]}"; exit 1; }
+
+          # 首选 buildx imagetools；若它产出 OCI index（SWR 不接受），退回 docker manifest
+          # 生成 Docker v2 manifest list。
+          docker buildx imagetools create -t "$target" "${sources[@]}"
+          raw=$(docker buildx imagetools inspect --raw "$target")
+          media=${raw:0:400}
+          echo "manifest media type probe: ${media}"
+
+          case "$media" in
+            *application/vnd.docker.distribution.manifest.list.v2+json*)
+              echo "已生成 Docker v2 manifest list: $target";;
+            *application/vnd.oci.image.index.v1+json*)
+              echo "imagetools 产出 OCI index，退回 docker manifest 重建 Docker v2 manifest list"
+              docker manifest rm "$target" >/dev/null 2>&1 || true
+              docker manifest create "$target" "${sources[@]}"
+              docker manifest push "$target"
+              ;;
+            *)
+              echo "::error::未知 manifest 类型: $media"
+              exit 1;;
+          esac
